@@ -11,6 +11,10 @@
 #     writable by the injected user.
 #   - The user/group ID defaults to 1000, overridable per namespace with the
 #     annotation default/runAsUser: "<id>" (must be an integer).
+#   - runAsGroup (per container) and supplementalGroups (pod level) are only
+#     injected when the matching namespace annotation exists:
+#       default/runAsGroup: "<id>"
+#       default/supplementalGroups: "<id>[,<id>...]"  (comma-separated ints)
 #   - Namespace scope: skip excluded namespaces (glob match, see
 #     matchConditions) and any namespace labeled
 #     pod-security.kubernetes.io/enforce=baseline|privileged.
@@ -77,6 +81,23 @@ spec:
       expression: |
         object.spec.containers.transformList(i, c, "/spec/containers/" + string(i) + "/securityContext")
         + variables.initContainers.transformList(i, c, "/spec/initContainers/" + string(i) + "/securityContext")
+    # GID for per-container runAsGroup: only when the namespace annotation
+    # exists (-1 sentinel = "not set"; CEL ternary/&& short-circuit, so the
+    # int() conversion only runs when the annotation is present).
+    - name: runAsGroupID
+      expression: >-
+        has(namespaceObject.metadata.annotations) &&
+        "default/runAsGroup" in namespaceObject.metadata.annotations
+          ? int(namespaceObject.metadata.annotations["default/runAsGroup"])
+          : -1
+    # Pod-level supplementalGroups: comma-separated ints from the namespace
+    # annotation, empty list when the annotation is absent.
+    - name: supplementalGroups
+      expression: >-
+        has(namespaceObject.metadata.annotations) &&
+        "default/supplementalGroups" in namespaceObject.metadata.annotations
+          ? namespaceObject.metadata.annotations["default/supplementalGroups"].split(",").map(s, int(s.trim()))
+          : []
   mutations:
     - patchType: JSONPatch
       jsonPatch:
@@ -85,6 +106,10 @@ spec:
           // Pod-level securityContext: ensure it exists, then add fsGroup if absent.
           + (has(object.spec.securityContext) ? [] : [JSONPatch{op: "add", path: "/spec/securityContext", value: {}}])
           + (has(object.spec.securityContext.fsGroup) ? [] : [JSONPatch{op: "add", path: "/spec/securityContext/fsGroup", value: variables.runAsUserID}])
+          // Pod-level supplementalGroups (only when the namespace annotation exists).
+          + (variables.supplementalGroups.size() > 0 && !has(object.spec.securityContext.supplementalGroups)
+              ? [JSONPatch{op: "add", path: "/spec/securityContext/supplementalGroups", value: variables.supplementalGroups}]
+              : [])
           // Per container (containers + initContainers): ensure securityContext exists.
           + variables.allContainers.transformList(i, c, !has(c.securityContext),
               JSONPatch{op: "add", path: variables.paths[i], value: {}})
@@ -100,6 +125,12 @@ spec:
           + variables.allContainers.transformList(i, c,
               !has(c.securityContext) || !has(c.securityContext.runAsUser),
               JSONPatch{op: "add", path: variables.paths[i] + "/runAsUser", value: variables.runAsUserID})
+          // runAsGroup (only when the namespace annotation exists).
+          + (variables.runAsGroupID >= 0
+              ? variables.allContainers.transformList(i, c,
+                  !has(c.securityContext) || !has(c.securityContext.runAsGroup),
+                  JSONPatch{op: "add", path: variables.paths[i] + "/runAsGroup", value: variables.runAsGroupID})
+              : [])
           // seccompProfile: RuntimeDefault
           + variables.allContainers.transformList(i, c,
               !has(c.securityContext) || !has(c.securityContext.seccompProfile),

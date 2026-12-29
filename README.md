@@ -20,6 +20,11 @@ Additional behavior:
 - **Namespace user-ID override** — annotate a namespace with
   `default/runAsUser: "<integer>"` to use a different ID for both
   `runAsUser` and `fsGroup` (default: `1000`).
+- **Opt-in group settings** — `runAsGroup` (per container) and
+  `supplementalGroups` (pod level) are injected **only** when the matching
+  namespace annotation exists; nothing is set by default:
+  - `default/runAsGroup: "<integer>"`
+  - `default/supplementalGroups: "<int>[,<int>...]"` (comma-separated)
 - **Windows pods are skipped** (`spec.os.name: windows` — seccomp/runAsUser
   hardening doesn't apply there).
 - **CREATE only** — securityContexts are immutable after admission anyway.
@@ -53,6 +58,19 @@ kubectl annotate ns my-app default/runAsUser=3000
 The value must be an integer; pods created **before** the annotation keep
 their old values (CREATE-only).
 
+`runAsGroup` and `supplementalGroups` follow the same pattern but are
+**not set by default** — they are only injected when the namespace has the
+annotation:
+
+```bash
+kubectl annotate ns my-app default/runAsGroup=2000
+kubectl annotate ns my-app default/supplementalGroups=3000,4000
+```
+
+`supplementalGroups` is a comma-separated list of integers (whitespace is
+ignored) and lands at pod level in `spec.securityContext.supplementalGroups`;
+`runAsGroup` is added per container like `runAsUser`.
+
 ## Namespace scope
 
 The policy skips:
@@ -79,6 +97,9 @@ a failed `add` aborts the whole patch). Computed values live in
 - `allContainers` — containers + initContainers
 - `runAsUserID` — namespace annotation `default/runAsUser` if
   present, else `1000`
+- `runAsGroupID` / `supplementalGroups` — parsed from the
+  `default/runAsGroup` / `default/supplementalGroups` annotations; empty/
+  `-1` sentinel when absent, so no ops are emitted
 - `paths` — per-container `/spec/containers/<i>/securityContext` and
   `/spec/initContainers/<i>/securityContext` paths via the standard
   two-variable comprehension `transformList` (Kubernetes CEL, 1.33+)
@@ -142,6 +163,9 @@ are still rejected by PSA.
 | User sets `runAsNonRoot: false` | not overwritten; PSA rejects (by design) |
 | Pod with `initContainers` | init + regular containers both hardened |
 | Namespace annotated `default/runAsUser: 3000` | `runAsUser: 3000` + `fsGroup: 3000` everywhere |
+| No group annotations | no `runAsGroup` / `supplementalGroups` injected |
+| Namespace annotated `default/runAsGroup: 2000` + `default/supplementalGroups: 3000, 4000` | `runAsGroup: 2000` per container, pod `supplementalGroups: [3000, 4000]` |
+| User sets own `runAsGroup` / `supplementalGroups` | kept, not overwritten |
 | Two containers, second with partial `securityContext` | both mutated at correct indices |
 | Windows pod (`spec.os.name: windows`) | skipped entirely |
 | Namespace `kube-system` (glob exclusion) | skipped entirely |
