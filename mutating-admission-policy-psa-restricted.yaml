@@ -1,0 +1,166 @@
+# Native replacement for the 5 OPA Gatekeeper Assign policies in
+# b-team-hq/gatekeeper-policies (gatekeeper-psa-restricted-mutations.yaml).
+#
+# Requires Kubernetes >= 1.36 (MutatingAdmissionPolicy v1, GA, enabled by default).
+#
+# Semantics replicated from the Gatekeeper Assigns:
+#   - Each of the 5 securityContext fields is added per container ONLY when
+#     absent (Gatekeeper pathTests: MustNotExist). User-set values are never
+#     overwritten.
+#   - Namespace scope: skip the 9 system/vKS namespaces and any namespace
+#     labeled pod-security.kubernetes.io/enforce=baseline|privileged.
+#
+# Implementation notes:
+#   - Mutations are applied sequentially in list order (confirmed in
+#     k8s.io/apiserver .../policy/mutating/dispatcher.go). Mutations 1-4
+#     (ApplyConfiguration) create/populate securityContext; mutation 5
+#     (JSONPatch) then only has to deal with capabilities.
+#   - capabilities.drop is listType=atomic, so ApplyConfiguration patches that
+#     touch it are rejected by the API server ("may not mutate atomic arrays").
+#     Atomic fields require patchType: JSONPatch.
+#   - Mutation 5 has two branches so every JSONPatch "add" targets an existing
+#     parent object (RFC 6902 does not create intermediate objects):
+#       a) container without securityContext.capabilities -> add the whole
+#          capabilities object {drop: ["ALL"]} (parent securityContext exists,
+#          guaranteed by mutations 1-4)
+#       b) container with capabilities but without drop -> add only drop
+#          (preserves user-set capabilities.add etc.)
+#   - Container indices for JSON paths come from the standard Kubernetes CEL
+#     function list.indexOf (k8s.io/apiserver/pkg/cel/library/lists.go).
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: psa-restricted-mutations
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: IfNeeded
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values:
+            - kube-system
+            - kube-public
+            - kube-node-lease
+            - gatekeeper-system
+            - vmware-system-vksm
+            - vmware-system-antrea
+            - vmware-system-csi
+            - vmware-system-cloud-provider
+            - tkg-system
+        - key: pod-security.kubernetes.io/enforce
+          operator: NotIn
+          values:
+            - baseline
+            - privileged
+  mutations:
+    # 1. securityContext.allowPrivilegeEscalation: false (only if not set)
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: |
+          Object{
+            spec: Object.spec{
+              containers: object.spec.containers.filter(c,
+                !has(c.securityContext) || !has(c.securityContext.allowPrivilegeEscalation)
+              ).map(c, Object.spec.containers{
+                name: c.name,
+                securityContext: Object.spec.containers.securityContext{
+                  allowPrivilegeEscalation: false
+                }
+              })
+            }
+          }
+    # 2. securityContext.runAsNonRoot: true (only if not set)
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: |
+          Object{
+            spec: Object.spec{
+              containers: object.spec.containers.filter(c,
+                !has(c.securityContext) || !has(c.securityContext.runAsNonRoot)
+              ).map(c, Object.spec.containers{
+                name: c.name,
+                securityContext: Object.spec.containers.securityContext{
+                  runAsNonRoot: true
+                }
+              })
+            }
+          }
+    # 3. securityContext.runAsUser: 1000 (only if not set)
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: |
+          Object{
+            spec: Object.spec{
+              containers: object.spec.containers.filter(c,
+                !has(c.securityContext) || !has(c.securityContext.runAsUser)
+              ).map(c, Object.spec.containers{
+                name: c.name,
+                securityContext: Object.spec.containers.securityContext{
+                  runAsUser: 1000
+                }
+              })
+            }
+          }
+    # 4. securityContext.seccompProfile: {type: RuntimeDefault} (only if not set)
+    - patchType: ApplyConfiguration
+      applyConfiguration:
+        expression: |
+          Object{
+            spec: Object.spec{
+              containers: object.spec.containers.filter(c,
+                !has(c.securityContext) || !has(c.securityContext.seccompProfile)
+              ).map(c, Object.spec.containers{
+                name: c.name,
+                securityContext: Object.spec.containers.securityContext{
+                  seccompProfile: Object.spec.containers.securityContext.seccompProfile{
+                    type: "RuntimeDefault"
+                  }
+                }
+              })
+            }
+          }
+    # 5a. capabilities.drop: ["ALL"] for containers with NO capabilities block
+    #     (JSONPatch because capabilities.drop is an atomic list; two branches
+    #     so every add targets an existing parent)
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          object.spec.containers.filter(c,
+            !has(c.securityContext) || !has(c.securityContext.capabilities)
+          ).map(c, JSONPatch{
+            op: "add",
+            path: "/spec/containers/" + string(object.spec.containers.indexOf(c)) + "/securityContext/capabilities",
+            value: Object.spec.containers.securityContext.capabilities{
+              drop: ["ALL"]
+            }
+          })
+    # 5b. capabilities.drop: ["ALL"] for containers WITH capabilities but no drop
+    #     (adds only drop, preserving user-set capabilities.add etc.)
+    - patchType: JSONPatch
+      jsonPatch:
+        expression: |
+          object.spec.containers.filter(c,
+            has(c.securityContext) &&
+            has(c.securityContext.capabilities) &&
+            !has(c.securityContext.capabilities.drop)
+          ).map(c, JSONPatch{
+            op: "add",
+            path: "/spec/containers/" + string(object.spec.containers.indexOf(c)) + "/securityContext/capabilities/drop",
+            value: ["ALL"]
+          })
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: psa-restricted-mutations
+spec:
+  policyName: psa-restricted-mutations
+  # No matchResources needed: all scoping (resource kind, operations,
+  # namespace exclusions) lives in the policy's matchConstraints.
