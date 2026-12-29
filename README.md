@@ -18,7 +18,7 @@ field is absent** (user-set values are never overwritten):
 Additional behavior:
 
 - **Namespace user-ID override** — annotate a namespace with
-  `b-team-hq.io/run-as-user: "<integer>"` to use a different ID for both
+  `default/runAsUser: "<integer>"` to use a different ID for both
   `runAsUser` and `fsGroup` (default: `1000`).
 - **Windows pods are skipped** (`spec.os.name: windows` — seccomp/runAsUser
   hardening doesn't apply there).
@@ -47,7 +47,7 @@ Default ID is `1000`. To use another one for a namespace (applies to both
 `runAsUser` per container and `fsGroup` at pod level):
 
 ```bash
-kubectl annotate ns my-app b-team-hq.io/run-as-user=3000
+kubectl annotate ns my-app default/runAsUser=3000
 ```
 
 The value must be an integer; pods created **before** the annotation keep
@@ -77,7 +77,7 @@ a failed `add` aborts the whole patch). Computed values live in
 
 - `initContainers` — `object.spec.?initContainers.orValue([])`
 - `allContainers` — containers + initContainers
-- `runAsUserID` — namespace annotation `b-team-hq.io/run-as-user` if
+- `runAsUserID` — namespace annotation `default/runAsUser` if
   present, else `1000`
 - `paths` — per-container `/spec/containers/<i>/securityContext` and
   `/spec/initContainers/<i>/securityContext` paths via the standard
@@ -141,7 +141,7 @@ are still rejected by PSA.
 | User sets `drop: ["NET_RAW", "ALL"]` | untouched |
 | User sets `runAsNonRoot: false` | not overwritten; PSA rejects (by design) |
 | Pod with `initContainers` | init + regular containers both hardened |
-| Namespace annotated `b-team-hq.io/run-as-user: 3000` | `runAsUser: 3000` + `fsGroup: 3000` everywhere |
+| Namespace annotated `default/runAsUser: 3000` | `runAsUser: 3000` + `fsGroup: 3000` everywhere |
 | Two containers, second with partial `securityContext` | both mutated at correct indices |
 | Windows pod (`spec.os.name: windows`) | skipped entirely |
 | Namespace `kube-system` (glob exclusion) | skipped entirely |

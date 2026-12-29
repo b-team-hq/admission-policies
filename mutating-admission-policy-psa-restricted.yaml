@@ -10,7 +10,7 @@
 #   - fsGroup is set at the pod level (same ID as runAsUser) so volumes are
 #     writable by the injected user.
 #   - The user/group ID defaults to 1000, overridable per namespace with the
-#     annotation b-team-hq.io/run-as-user: "<id>" (must be an integer).
+#     annotation default/runAsUser: "<id>" (must be an integer).
 #   - Namespace scope: skip excluded namespaces (glob match, see
 #     matchConditions) and any namespace labeled
 #     pod-security.kubernetes.io/enforce=baseline|privileged.
@@ -69,8 +69,8 @@ spec:
     - name: runAsUserID
       expression: >-
         has(namespaceObject.metadata.annotations) &&
-        "b-team-hq.io/run-as-user" in namespaceObject.metadata.annotations
-          ? int(namespaceObject.metadata.annotations["b-team-hq.io/run-as-user"])
+        "default/runAsUser" in namespaceObject.metadata.annotations
+          ? int(namespaceObject.metadata.annotations["default/runAsUser"])
           : 1000
     # Per-container securityContext JSON paths, aligned with allContainers.
     - name: paths
