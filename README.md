@@ -1,7 +1,17 @@
-# Native MutatingAdmissionPolicy replacement for the Gatekeeper PSA-restricted mutations
+# PSA-restricted pod mutation via MutatingAdmissionPolicy
 
-Drop-in replacement for [`gatekeeper-psa-restricted-mutations.yaml`](https://github.com/b-team-hq/gatekeeper-policies)
-using native Kubernetes `MutatingAdmissionPolicy` (no Gatekeeper required).
+Auto-harden pods so they pass the Pod Security Admission **restricted**
+profile, using a native Kubernetes `MutatingAdmissionPolicy` — no webhooks,
+no admission-controller deployment, just two small YAML objects.
+
+Every pod created in scope gets the following added per container, **only
+when the field is absent** (user-set values are never overwritten):
+
+1. `securityContext.allowPrivilegeEscalation: false`
+2. `securityContext.capabilities.drop: ["ALL"]`
+3. `securityContext.runAsNonRoot: true`
+4. `securityContext.runAsUser: 1000`
+5. `securityContext.seccompProfile.type: RuntimeDefault`
 
 ## Requirements
 
@@ -17,34 +27,30 @@ Check your version first:
 kubectl version -o json | jq .kubernetesVersion   # or: kubectl get --raw /version
 ```
 
-If you are on 1.34/1.35, stay on Gatekeeper (or upgrade VKS) — the `v1beta1`
-API there requires a feature gate you likely cannot enable on VKS.
+On 1.34/1.35 the `v1beta1` API requires a feature gate you likely cannot
+enable — upgrade the cluster or use a webhook-based mutator instead.
 
-## What it replicates
+## Namespace scope
 
-All 5 Gatekeeper `Assign` mutations, per container, only when the field is
-absent (`MustNotExist`):
+The policy skips:
 
-1. `securityContext.allowPrivilegeEscalation: false`
-2. `securityContext.capabilities.drop: ["ALL"]`
-3. `securityContext.runAsNonRoot: true`
-4. `securityContext.runAsUser: 1000`
-5. `securityContext.seccompProfile.type: RuntimeDefault`
-
-Namespace scope (identical to the Gatekeeper `match` block):
-
-- Excluded: `kube-system`, `kube-public`, `kube-node-lease`, `gatekeeper-system`,
+- `kube-system`, `kube-public`, `kube-node-lease`, `gatekeeper-system`,
   `vmware-system-vksm`, `vmware-system-antrea`, `vmware-system-csi`,
   `vmware-system-cloud-provider`, `tkg-system` (via the automatic
   `kubernetes.io/metadata.name` label)
-- Skipped when `pod-security.kubernetes.io/enforce` is `baseline` or `privileged`
-  (label selector `NotIn` also matches namespaces without the label, same as Gatekeeper)
+- Any namespace labeled `pod-security.kubernetes.io/enforce` of `baseline`
+  or `privileged` (a `NotIn` selector also matches namespaces without the
+  label)
 
-Mechanics: mutations 1–4 (`allowPrivilegeEscalation`, `runAsNonRoot`,
-`runAsUser`, `seccompProfile`) are `ApplyConfiguration` patches that filter
-containers missing the field and patch only those; patches merge
-field-by-field (server-side-apply semantics), so user-set values are never
-overwritten — e.g. a container with `runAsUser: 2000` keeps it.
+Adjust the `namespaceSelector` in the manifest to fit your cluster.
+
+## How it works
+
+Mutations 1–4 (`allowPrivilegeEscalation`, `runAsNonRoot`, `runAsUser`,
+`seccompProfile`) are `ApplyConfiguration` patches that filter containers
+missing the field and patch only those; patches merge field-by-field
+(server-side-apply semantics), so user-set values are never overwritten —
+e.g. a container with `runAsUser: 2000` keeps it.
 
 `capabilities.drop` is different: it is an **atomic list** (`listType=atomic`),
 and the API server statically rejects any `ApplyConfiguration` that touches
@@ -61,24 +67,26 @@ parent object (RFC 6902 does not create intermediate objects):
 - container with `capabilities` but no `drop` → `add` only `drop`, preserving
   user-set `capabilities.add` etc.
 
-## Deliberate differences / notes
+Mutations are applied sequentially in list order, and
+`reinvocationPolicy: IfNeeded` keeps the result stable under reinvocation.
 
-- **Scope is `spec.containers` only** — same as the Gatekeeper policies (they do
-  not touch `initContainers`). PSA `restricted` also checks initContainers, so
-  if you want full compliance you may want to extend the expressions (same
-  pattern on `object.spec.initContainers`).
+## Notes
+
+- **Scope is `spec.containers` only.** PSA `restricted` also checks
+  `initContainers`, so if you want full compliance, extend the expressions
+  (same pattern on `object.spec.initContainers`).
 - `failurePolicy: Fail` — if a CEL expression ever errors, Pod creation is
-  rejected rather than silently admitted unmutated. Use `Ignore` for a softer
-  rollout if preferred.
-- `UPDATE` is included to match Gatekeeper (which mutates on create/update);
-  pod securityContext is immutable in practice, so this is CREATE-dominated.
-- During coexistence with Gatekeeper (before you remove it) both mutators are
-  idempotent "add if absent" — they converge on the same result, so applying
-  the MAP first and removing Gatekeeper afterwards is safe.
+  rejected rather than silently admitted unmutated. Use `Ignore` for a
+  softer rollout.
+- `UPDATE` is included; pod securityContext is immutable in practice, so
+  this is CREATE-dominated.
+- MAP mutations run **before** PSA validation, so injected pods pass
+  `restricted`, while user-set-but-invalid values (e.g.
+  `runAsNonRoot: false`) are still rejected by PSA.
 
-## Migration steps
+## Install
 
-1. Apply inside the VKS workload cluster:
+1. Apply in the workload cluster:
 
    ```bash
    kubectl apply -f mutating-admission-policy-psa-restricted.yaml
@@ -100,42 +108,41 @@ parent object (RFC 6902 does not create intermediate objects):
 3. Check policy health:
 
    ```bash
-  kubectl get mutatingadmissionpolicy psa-restricted-mutations -o jsonpath='{.status}' | jq
+   kubectl get mutatingadmissionpolicy psa-restricted-mutations -o jsonpath='{.status}' | jq
    ```
 
-4. Remove the Gatekeeper path — per the repo README, patch the AddonInstall
-   first, then delete it:
-
-   ```bash
-   kubectl patch addoninstall gatekeeper-addoninstall -n <supervisor-ns> \
-     --type merge -p '{"spec":{"stopMatchingBehavior":"Uninstall"}}'
-   kubectl delete addoninstall gatekeeper-addoninstall -n <supervisor-ns>
-   ```
-
-   (Or just delete the 5 `Assign` objects and keep the Gatekeeper addon if
-   other policies depend on it.)
-
-## Verified on cluster-1 (VKS, k8s v1.36.6+vmware.2)
-
-Validated with server-side dry-runs after removing the 5 Gatekeeper `Assign`
-objects, so the MAP was tested in isolation:
+## Verified on VKS (k8s v1.36.6+vmware.2)
 
 | Case | Result |
 |---|---|
 | Bare pod | all 5 fields injected |
 | User sets `runAsUser: 2000` | 2000 kept, other 4 fields injected |
-| User sets `capabilities: {}` | `drop: ["ALL"]` added (branch 5a) |
+| User sets `capabilities: {}` | `drop: ["ALL"]` added |
 | User sets `drop: ["NET_RAW", "ALL"]` | untouched |
 | Two containers, second with partial `securityContext` | both mutated at correct indices |
 | Real (non-dry-run) pod create | persisted with all 5 fields |
-| Namespace labeled `pod-security.kubernetes.io/enforce: baseline` (gatekeeper-system) | untouched, user values intact |
+| Namespace labeled `pod-security.kubernetes.io/enforce: baseline` | untouched, user values intact |
 
 Note: VKS enforces PSA `restricted` by default on unlabeled namespaces
-(opt-outs are the `baseline`/`privileged` labels), which is exactly why these
-injections are needed. MAP mutations run before PSA validation, so injected
-pods pass `restricted` while user-set-but-invalid values (e.g.
-`runAsNonRoot: false`) are still rejected by PSA — same behavior as with
-Gatekeeper.
+(opt-outs are the `baseline`/`privileged` labels) — which is exactly what
+this policy exists to satisfy.
+
+## Comparison with a webhook mutator (e.g. Gatekeeper `Assign`)
+
+If you currently mutate pods with OPA Gatekeeper (or any webhook-based
+mutator), the behavior maps 1:1:
+
+- Gatekeeper `pathTests: MustNotExist` → the CEL `!has(...)` filters here
+- Gatekeeper `match` (kinds/namespaces) → `matchConstraints` +
+  `namespaceSelector` here
+- Both are idempotent "add if absent", so they can coexist during a cutover
+  and converge on the same result.
+
+Differences: no webhook deployment or certificates to run; mutations are
+statically validated at policy-apply time (CEL type checking, atomic-field
+rules); but CEL expressions are harder to debug than Rego, and `Assign`
+parameterization via `constraintParameters` has no direct equivalent here
+(bake defaults into the expressions or use `paramKind`).
 
 ## Rollback
 

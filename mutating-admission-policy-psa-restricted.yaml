@@ -1,14 +1,13 @@
-# Native replacement for the 5 OPA Gatekeeper Assign policies in
-# b-team-hq/gatekeeper-policies (gatekeeper-psa-restricted-mutations.yaml).
+# Auto-harden pods to pass the Pod Security Admission "restricted" profile,
+# using a native Kubernetes MutatingAdmissionPolicy (no webhooks needed).
 #
 # Requires Kubernetes >= 1.36 (MutatingAdmissionPolicy v1, GA, enabled by default).
 #
-# Semantics replicated from the Gatekeeper Assigns:
+# Semantics:
 #   - Each of the 5 securityContext fields is added per container ONLY when
-#     absent (Gatekeeper pathTests: MustNotExist). User-set values are never
-#     overwritten.
-#   - Namespace scope: skip the 9 system/vKS namespaces and any namespace
-#     labeled pod-security.kubernetes.io/enforce=baseline|privileged.
+#     absent. User-set values are never overwritten.
+#   - Namespace scope: skip the 9 system/VKS-managed namespaces and any
+#     namespace labeled pod-security.kubernetes.io/enforce=baseline|privileged.
 #
 # Implementation notes:
 #   - Mutations are applied sequentially in list order (confirmed in
